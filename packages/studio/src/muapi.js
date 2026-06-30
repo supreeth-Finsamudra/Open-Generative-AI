@@ -1,12 +1,22 @@
 import { getModelById, getVideoModelById, getI2IModelById, getI2VModelById, getV2VModelById, getRecastModelById, getLipSyncModelById, getAudioModelById } from './models.js';
 
-// In an http(s) browser we route through the host app's proxy (Next.js routes
-// under /api/* re-issue the call server-side) so api.muapi.ai CORS is bypassed.
-// SSR (no window) and Electron's file:// renderer call the upstream directly.
+// kie.ai unified "jobs" API. In an http(s) browser we route through the host
+// app's proxy (Next.js routes under /api/* re-issue the call server-side) so
+// api.kie.ai CORS is bypassed. SSR (no window) and Electron's file:// renderer
+// call upstream directly.
+//   submit: POST {BASE}/api/v1/jobs/createTask  { model, input } -> data.taskId
+//   poll:   GET  {BASE}/api/v1/jobs/recordInfo?taskId=...        -> data.state + data.resultJson
+// Auth is `Authorization: Bearer <key>`.
 const BASE_URL = (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http'))
     ? '/api'
-    : 'https://api.muapi.ai';
+    : 'https://api.kie.ai';
 const PROXY_WF_BASE = '/api/workflow';
+
+function authHeaders(key, json = true) {
+    const h = { 'Authorization': `Bearer ${key}` };
+    if (json) h['Content-Type'] = 'application/json';
+    return h;
+}
 
 function notifyAuthRequired(status, detail) {
     if (typeof window === 'undefined') return;
@@ -14,24 +24,53 @@ function notifyAuthRequired(status, detail) {
     window.dispatchEvent(new CustomEvent('muapi:auth-required', { detail: { status, message: detail } }));
 }
 
+// Strip null/undefined/empty so kie.ai input validation doesn't choke.
+function cleanInput(input) {
+    const out = {};
+    for (const k in input) {
+        const v = input[k];
+        if (v === null || v === undefined || v === '') continue;
+        out[k] = v;
+    }
+    return out;
+}
+
+// Pull the first output URL out of a recordInfo result. resultJson is a JSON
+// string: {"resultUrls":[...]} — tolerate a few alternate shapes too.
+function extractUrl(data) {
+    if (data.resultJson) {
+        try {
+            const parsed = typeof data.resultJson === 'string' ? JSON.parse(data.resultJson) : data.resultJson;
+            const urls = parsed.resultUrls || parsed.urls || parsed.result_urls;
+            if (Array.isArray(urls) && urls.length) return urls[0];
+            if (typeof urls === 'string') return urls;
+        } catch (e) { /* fall through */ }
+    }
+    if (Array.isArray(data.resultUrls) && data.resultUrls.length) return data.resultUrls[0];
+    return data.url || data.output?.url || null;
+}
+
 async function pollForResult(requestId, key, maxAttempts = 900, interval = 2000) {
-    const pollUrl = `${BASE_URL}/api/v1/predictions/${requestId}/result`;
+    const pollUrl = `${BASE_URL}/api/v1/jobs/recordInfo?taskId=${encodeURIComponent(requestId)}`;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         await new Promise(resolve => setTimeout(resolve, interval));
         try {
-            const response = await fetch(pollUrl, {
-                headers: { 'Content-Type': 'application/json', 'x-api-key': key }
-            });
+            const response = await fetch(pollUrl, { headers: authHeaders(key) });
             if (!response.ok) {
                 const errText = await response.text();
                 if (response.status >= 500) continue;
                 notifyAuthRequired(response.status, errText);
                 throw new Error(`Poll Failed: ${response.status} - ${errText.slice(0, 100)}`);
             }
-            const data = await response.json();
-            const status = data.status?.toLowerCase();
-            if (status === 'completed' || status === 'succeeded' || status === 'success') return data;
-            if (status === 'failed' || status === 'error') throw new Error(`Generation failed: ${data.error || 'Unknown error'}`);
+            const json = await response.json();
+            const data = json.data || json;
+            const state = (data.state || data.status || '').toLowerCase();
+            if (state === 'success' || state === 'completed' || state === 'succeeded') {
+                return { ...data, url: extractUrl(data) };
+            }
+            if (state === 'fail' || state === 'failed' || state === 'error') {
+                throw new Error(`Generation failed: ${data.failMsg || data.failCode || data.error || 'Unknown error'}`);
+            }
         } catch (error) {
             if (attempt === maxAttempts) throw error;
         }
@@ -39,12 +78,14 @@ async function pollForResult(requestId, key, maxAttempts = 900, interval = 2000)
     throw new Error('Generation timed out after polling.');
 }
 
-async function submitAndPoll(endpoint, payload, key, onRequestId, maxAttempts = 60) {
-    const url = `${BASE_URL}/api/v1/${endpoint}`;
+// `model` is the kie.ai model id (a catalog entry's `endpoint`); `payload` is
+// the model-specific input object.
+async function submitAndPoll(model, payload, key, onRequestId, maxAttempts = 60) {
+    const url = `${BASE_URL}/api/v1/jobs/createTask`;
     const response = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-api-key': key },
-        body: JSON.stringify(payload)
+        headers: authHeaders(key),
+        body: JSON.stringify({ model, input: cleanInput(payload) })
     });
     if (!response.ok) {
         const errText = await response.text();
@@ -52,12 +93,10 @@ async function submitAndPoll(endpoint, payload, key, onRequestId, maxAttempts = 
         throw new Error(`API Request Failed: ${response.status} ${response.statusText} - ${errText.slice(0, 100)}`);
     }
     const submitData = await response.json();
-    const requestId = submitData.request_id || submitData.id;
+    const requestId = submitData.data?.taskId || submitData.data?.task_id || submitData.taskId;
     if (!requestId) return submitData;
     if (onRequestId) onRequestId(requestId);
-    const result = await pollForResult(requestId, key, maxAttempts);
-    const outputUrl = result.outputs?.[0] || result.url || result.output?.url;
-    return { ...result, url: outputUrl };
+    return pollForResult(requestId, key, maxAttempts);
 }
 
 export async function generateImage(apiKey, params) {
@@ -76,6 +115,7 @@ export async function generateImage(apiKey, params) {
         payload.image_url = null;
     }
     if (params.seed && params.seed !== -1) payload.seed = params.seed;
+    Object.assign(payload, modelInfo?.defaults || {});
     return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 60);
 }
 
@@ -87,7 +127,7 @@ export async function generateI2I(apiKey, params) {
     const imageField = modelInfo?.imageField || 'image_url';
     const imagesList = params.images_list?.length > 0 ? params.images_list : (params.image_url ? [params.image_url] : null);
     if (imagesList) {
-        if (imageField === 'images_list') payload.images_list = imagesList;
+        if (modelInfo?.imagesAsArray || imageField === 'images_list') payload[imageField] = imagesList;
         else payload[imageField] = imagesList[0];
     }
     if (modelInfo?.swapField && params.swap_url) {
@@ -99,6 +139,7 @@ export async function generateI2I(apiKey, params) {
     if (modelInfo?.inputs?.name) {
         payload.name = params.name || modelInfo.inputs.name.default;
     }
+    Object.assign(payload, modelInfo?.defaults || {});
     return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 60);
 }
 
@@ -108,11 +149,12 @@ export async function generateVideo(apiKey, params) {
     const payload = {};
     if (params.prompt) payload.prompt = params.prompt;
     if (params.aspect_ratio) payload.aspect_ratio = params.aspect_ratio;
-    if (params.duration) payload.duration = params.duration;
+    if (params.duration) payload.duration = String(params.duration);
     if (params.resolution) payload.resolution = params.resolution;
     if (params.quality) payload.quality = params.quality;
     if (params.mode) payload.mode = params.mode;
     if (params.image_url) payload.image_url = params.image_url;
+    Object.assign(payload, modelInfo?.defaults || {});
     return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
@@ -122,32 +164,33 @@ export async function generateI2V(apiKey, params) {
     const payload = {};
     if (params.prompt) payload.prompt = params.prompt;
     const imageField = modelInfo?.imageField || 'image_url';
-    if (params.images_list && params.images_list.length > 0) {
-        if (imageField === 'images_list') payload.images_list = params.images_list;
-        else payload[imageField] = params.images_list[0];
-    } else if (params.image_url) {
-        if (imageField === 'images_list') payload.images_list = [params.image_url];
-        else payload[imageField] = params.image_url;
+    const asArray = modelInfo?.imagesAsArray || imageField === 'images_list';
+    const imgs = (params.images_list && params.images_list.length > 0)
+        ? params.images_list
+        : (params.image_url ? [params.image_url] : null);
+    if (imgs) {
+        payload[imageField] = asArray ? imgs : imgs[0];
     }
     const lastImageField = modelInfo?.lastImageField;
     if (lastImageField && params.last_image) {
-        if (lastImageField === 'images_list') {
-            if (!payload.images_list) payload.images_list = [];
-            if (payload.images_list.indexOf(params.last_image) === -1) {
-                payload.images_list.push(params.last_image);
+        if (asArray && lastImageField === imageField) {
+            if (!payload[imageField]) payload[imageField] = [];
+            if (payload[imageField].indexOf(params.last_image) === -1) {
+                payload[imageField].push(params.last_image);
             }
         } else {
             payload[lastImageField] = params.last_image;
         }
     }
     if (params.aspect_ratio) payload.aspect_ratio = params.aspect_ratio;
-    if (params.duration) payload.duration = params.duration;
+    if (params.duration) payload.duration = String(params.duration);
     if (params.resolution) payload.resolution = params.resolution;
     if (params.quality) payload.quality = params.quality;
     if (params.mode) payload.mode = params.mode;
     if (modelInfo?.inputs?.name) {
         payload.name = params.name || modelInfo.inputs.name.default;
     }
+    Object.assign(payload, modelInfo?.defaults || {});
     return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
@@ -223,13 +266,16 @@ export async function generateAudio(apiKey, params) {
 
 export function uploadFile(apiKey, file, onProgress) {
     return new Promise((resolve, reject) => {
-        const url = `${BASE_URL}/api/v1/upload_file`;
+        // kie.ai file-stream upload → returns a temporary public URL (data.downloadUrl).
+        const url = `${BASE_URL}/api/file-stream-upload`;
         const formData = new FormData();
         formData.append('file', file);
+        formData.append('uploadPath', 'images/user-uploads');
+        formData.append('fileName', file.name || 'upload');
 
         const xhr = new XMLHttpRequest();
         xhr.open('POST', url);
-        xhr.setRequestHeader('x-api-key', apiKey);
+        xhr.setRequestHeader('Authorization', `Bearer ${apiKey}`);
 
         if (onProgress) {
             xhr.upload.onprogress = (event) => {
@@ -244,7 +290,7 @@ export function uploadFile(apiKey, file, onProgress) {
             if (xhr.status >= 200 && xhr.status < 300) {
                 try {
                     const data = JSON.parse(xhr.responseText);
-                    const fileUrl = data.url || data.file_url || data.data?.url;
+                    const fileUrl = data.data?.downloadUrl || data.data?.fileUrl || data.data?.url || data.downloadUrl;
                     if (!fileUrl) {
                         reject(new Error('No URL returned from file upload'));
                     } else {

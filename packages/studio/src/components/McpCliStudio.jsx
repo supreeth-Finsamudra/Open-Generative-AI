@@ -23,7 +23,7 @@ muapi image generate "a cyberpunk city" \\
     description:
       'Connect Claude, Cursor, Windsurf, and any MCP-compatible assistant to 100+ generative models. Hosted endpoint — no install. 19 structured tools with input/output schemas, async polling, and account management.',
     code: `claude mcp add --transport http muapi \\
-  https://api.muapi.ai/mcp \\
+  https://api.kie.ai/mcp \\
   --header "Authorization: Bearer YOUR_KEY"`,
     href: 'https://github.com/SamurAIGPT/muapi-mcp-server',
   },

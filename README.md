@@ -1,5 +1,19 @@
 # Open Generative AI — Unrestricted Open-Source Alternative to AI Video Platforms
 
+> ### 🔱 kie.ai fork
+> This fork swaps the original **Muapi.ai** backend for **[kie.ai](https://kie.ai)**. Bring a kie.ai API key (create one at <https://kie.ai/api-key>) and paste it into the app's API-key field.
+>
+> **What changed**
+> - The API client now speaks kie.ai's unified **jobs** API: `POST /api/v1/jobs/createTask` with `{ model, input }`, polled via `GET /api/v1/jobs/recordInfo?taskId=…`, authenticated with `Authorization: Bearer <key>`. Uploads go to `POST /api/file-stream-upload`.
+> - The model catalog (`packages/studio/src/models.js`) is a **curated, verified working set** mapped to kie.ai model ids:
+>   - **Text → image:** Nano Banana (`google/nano-banana`)
+>   - **Image → image:** Nano Banana Edit (`google/nano-banana-edit`)
+>   - **Text → video:** Kling 2.6 (`kling-2.6/text-to-video`)
+>   - **Image → video:** Kling 2.6 (`kling-2.6/image-to-video`)
+> - **Adding more models** is a few-line edit — copy a catalog entry, set `endpoint` to the kie.ai model id from <https://kie.ai/market>, and list its `input` fields under `inputs` (set `imageField: 'image_urls'` + `imagesAsArray: true` for models that take an array of image URLs).
+>
+> **Notes / not yet ported:** Muapi-proprietary features (account balance, workflows, agents, audio, recast, lip-sync, video-to-video) have no kie.ai equivalent and are left inert. The standalone Vite/Electron studio builds and runs; the Next.js web app's agent/workflow extras depend on git submodules that are unrelated to image/video generation.
+
 [![Powered by MuAPI](https://img.shields.io/badge/Powered%20by-MuAPI-6366f1?style=flat-square&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyQzYuNDggMiAyIDYuNDggMiAxMnM0LjQ4IDEwIDEwIDEwIDEwLTQuNDggMTAtMTBTMTcuNTIgMiAxMiAyem0tMSAxNHYtNGgtMnYtMmg0djZoLTJ6bTAtOFY2aDJ2MmgtMnoiLz48L3N2Zz4=)](https://muapi.ai?utm_source=github&utm_medium=badge&utm_campaign=open-generative-ai)
 
 

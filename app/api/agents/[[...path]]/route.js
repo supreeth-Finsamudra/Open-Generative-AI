@@ -1,14 +1,14 @@
 import { NextResponse } from 'next/server';
 
-const MUAPI_BASE = 'https://api.muapi.ai';
+const MUAPI_BASE = 'https://api.kie.ai';
 
 function getApiKey(request) {
     // Priority 1: Direct x-api-key header
     const headerKey = request.headers.get('x-api-key');
     if (headerKey) return headerKey;
 
-    // Priority 2: muapi_key cookie
-    const cookieKey = request.cookies.get('muapi_key')?.value;
+    // Priority 2: kie_key cookie
+    const cookieKey = request.cookies.get('kie_key')?.value;
     return cookieKey;
 }
 
@@ -21,8 +21,8 @@ function cleanHeaders(request) {
 }
 
 // Build the target URL without a trailing slash when path is empty.
-// e.g. GET /api/agents?is_template=true  → https://api.muapi.ai/agents?is_template=true
-// e.g. GET /api/agents/by-slug/foo       → https://api.muapi.ai/agents/by-slug/foo
+// e.g. GET /api/agents?is_template=true  → https://api.kie.ai/agents?is_template=true
+// e.g. GET /api/agents/by-slug/foo       → https://api.kie.ai/agents/by-slug/foo
 function buildTargetUrl(pathSegments, search) {
     const path = pathSegments.join('/');
     const base = `${MUAPI_BASE}/agents`;

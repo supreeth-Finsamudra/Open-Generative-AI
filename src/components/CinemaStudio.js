@@ -538,7 +538,7 @@ export function CinemaStudio() {
         const basePrompt = textarea.value.trim();
         if (!basePrompt) return;
 
-        const apiKey = localStorage.getItem('muapi_key');
+        const apiKey = localStorage.getItem('kie_key');
         if (!apiKey) {
             AuthModal(() => generateBtn.click());
             return;

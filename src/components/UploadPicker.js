@@ -324,7 +324,7 @@ export function createUploadPicker({ anchorContainer, onSelect, onClear, maxImag
         if (!files.length) return;
 
         if (needsKey()) {
-            const apiKey = localStorage.getItem('muapi_key');
+            const apiKey = localStorage.getItem('kie_key');
             if (!apiKey) {
                 AuthModal(() => fileInput.click());
                 return;

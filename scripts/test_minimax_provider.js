@@ -113,7 +113,7 @@ if (!apiKey) {
 
 console.log("\nRunning live API smoke test against muapi.ai …");
 
-const MUAPI_BASE = "https://api.muapi.ai";
+const MUAPI_BASE = "https://api.kie.ai";
 
 async function testMiniMaxImageGeneration() {
   const endpoint = minimaxModel.endpoint;

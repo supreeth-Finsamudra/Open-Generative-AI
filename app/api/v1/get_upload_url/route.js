@@ -1,11 +1,11 @@
 import { NextResponse } from 'next/server';
 
-const MUAPI_BASE = 'https://api.kie.ai';
+const MUAPI_BASE = 'https://api.muapi.ai';
 
 function getApiKey(request) {
     const headerKey = request.headers.get('x-api-key');
     if (headerKey) return headerKey;
-    const cookieKey = request.cookies.get('kie_key')?.value;
+    const cookieKey = request.cookies.get('muapi_key')?.value;
     return cookieKey;
 }
 

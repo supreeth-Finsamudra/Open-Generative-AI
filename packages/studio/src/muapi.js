@@ -1,18 +1,24 @@
 import { getModelById, getVideoModelById, getI2IModelById, getI2VModelById, getV2VModelById, getRecastModelById, getLipSyncModelById, getAudioModelById } from './models.js';
 
-// kie.ai unified "jobs" API. In an http(s) browser we route through the host
-// app's proxy (Next.js routes under /api/* re-issue the call server-side) so
-// api.kie.ai CORS is bypassed. SSR (no window) and Electron's file:// renderer
-// call upstream directly.
-//   submit: POST {BASE}/api/v1/jobs/createTask  { model, input } -> data.taskId
-//   poll:   GET  {BASE}/api/v1/jobs/recordInfo?taskId=...        -> data.state + data.resultJson
-// Auth is `Authorization: Bearer <key>`.
-const BASE_URL = (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http'))
-    ? '/api'
-    : 'https://api.kie.ai';
+// ── Dual provider ───────────────────────────────────────────────────────────
+// Generation (image / video / audio / lip-sync / v2v) runs on kie.ai's jobs API.
+// Muapi platform features (workflows, agents, apps, clipping, marketing, motion
+// graphics, recast, balance) stay on Muapi. In an http(s) browser both route
+// through the host app's Next.js proxies (kie → /api/kie/*, Muapi → /api/*) so
+// upstream CORS is bypassed and the key is injected server-side from a cookie.
+// SSR / Electron file:// renderers call upstream directly.
+const isBrowser = typeof window !== 'undefined' && window.location?.protocol?.startsWith('http');
+
+// Muapi (platform features + Muapi-only generation)
+const MUAPI_BASE = isBrowser ? '/api' : 'https://api.muapi.ai';
+const BASE_URL = MUAPI_BASE; // legacy alias used by the workflow/agent/app/balance helpers below
 const PROXY_WF_BASE = '/api/workflow';
 
-function authHeaders(key, json = true) {
+// kie.ai (image/video/audio/lipsync/v2v generation + uploads)
+const KIE_BASE = isBrowser ? '/api/kie' : 'https://api.kie.ai/api/v1';
+const KIE_UPLOAD_URL = isBrowser ? '/api/kie-upload' : 'https://api.kie.ai/api/file-stream-upload';
+
+function bearerHeaders(key, json = true) {
     const h = { 'Authorization': `Bearer ${key}` };
     if (json) h['Content-Type'] = 'application/json';
     return h;
@@ -24,6 +30,7 @@ function notifyAuthRequired(status, detail) {
     window.dispatchEvent(new CustomEvent('muapi:auth-required', { detail: { status, message: detail } }));
 }
 
+// ── kie.ai jobs protocol ──────────────────────────────────────────────────────
 // Strip null/undefined/empty so kie.ai input validation doesn't choke.
 function cleanInput(input) {
     const out = {};
@@ -50,12 +57,12 @@ function extractUrl(data) {
     return data.url || data.output?.url || null;
 }
 
-async function pollForResult(requestId, key, maxAttempts = 900, interval = 2000) {
-    const pollUrl = `${BASE_URL}/api/v1/jobs/recordInfo?taskId=${encodeURIComponent(requestId)}`;
+async function kiePoll(requestId, key, maxAttempts = 900, interval = 2000) {
+    const pollUrl = `${KIE_BASE}/jobs/recordInfo?taskId=${encodeURIComponent(requestId)}`;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         await new Promise(resolve => setTimeout(resolve, interval));
         try {
-            const response = await fetch(pollUrl, { headers: authHeaders(key) });
+            const response = await fetch(pollUrl, { headers: bearerHeaders(key) });
             if (!response.ok) {
                 const errText = await response.text();
                 if (response.status >= 500) continue;
@@ -80,11 +87,11 @@ async function pollForResult(requestId, key, maxAttempts = 900, interval = 2000)
 
 // `model` is the kie.ai model id (a catalog entry's `endpoint`); `payload` is
 // the model-specific input object.
-async function submitAndPoll(model, payload, key, onRequestId, maxAttempts = 60) {
-    const url = `${BASE_URL}/api/v1/jobs/createTask`;
+async function kieSubmitAndPoll(model, payload, key, onRequestId, maxAttempts = 60) {
+    const url = `${KIE_BASE}/jobs/createTask`;
     const response = await fetch(url, {
         method: 'POST',
-        headers: authHeaders(key),
+        headers: bearerHeaders(key),
         body: JSON.stringify({ model, input: cleanInput(payload) })
     });
     if (!response.ok) {
@@ -96,7 +103,56 @@ async function submitAndPoll(model, payload, key, onRequestId, maxAttempts = 60)
     const requestId = submitData.data?.taskId || submitData.data?.task_id || submitData.taskId;
     if (!requestId) return submitData;
     if (onRequestId) onRequestId(requestId);
-    return pollForResult(requestId, key, maxAttempts);
+    return kiePoll(requestId, key, maxAttempts);
+}
+
+// Back-compat alias so studios that call the client's poller directly to resume
+// a persisted kie job keep working.
+const pollForResult = kiePoll;
+
+// ── Muapi submit→poll protocol (platform-only generation: clipping, motion, etc.) ──
+async function muapiPoll(requestId, key, maxAttempts = 900, interval = 2000) {
+    const pollUrl = `${MUAPI_BASE}/api/v1/predictions/${requestId}/result`;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, interval));
+        try {
+            const response = await fetch(pollUrl, { headers: { 'Content-Type': 'application/json', 'x-api-key': key } });
+            if (!response.ok) {
+                const errText = await response.text();
+                if (response.status >= 500) continue;
+                notifyAuthRequired(response.status, errText);
+                throw new Error(`Poll Failed: ${response.status} - ${errText.slice(0, 100)}`);
+            }
+            const data = await response.json();
+            const status = data.status?.toLowerCase();
+            if (status === 'completed' || status === 'succeeded' || status === 'success') return data;
+            if (status === 'failed' || status === 'error') throw new Error(`Generation failed: ${data.error || 'Unknown error'}`);
+        } catch (error) {
+            if (attempt === maxAttempts) throw error;
+        }
+    }
+    throw new Error('Generation timed out after polling.');
+}
+
+async function muapiSubmitAndPoll(endpoint, payload, key, onRequestId, maxAttempts = 60) {
+    const url = `${MUAPI_BASE}/api/v1/${endpoint}`;
+    const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': key },
+        body: JSON.stringify(payload)
+    });
+    if (!response.ok) {
+        const errText = await response.text();
+        notifyAuthRequired(response.status, errText);
+        throw new Error(`API Request Failed: ${response.status} ${response.statusText} - ${errText.slice(0, 100)}`);
+    }
+    const submitData = await response.json();
+    const requestId = submitData.request_id || submitData.id;
+    if (!requestId) return submitData;
+    if (onRequestId) onRequestId(requestId);
+    const result = await muapiPoll(requestId, key, maxAttempts);
+    const outputUrl = result.outputs?.[0] || result.url || result.output?.url;
+    return { ...result, url: outputUrl };
 }
 
 export async function generateImage(apiKey, params) {
@@ -116,7 +172,7 @@ export async function generateImage(apiKey, params) {
     }
     if (params.seed && params.seed !== -1) payload.seed = params.seed;
     Object.assign(payload, modelInfo?.defaults || {});
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 60);
+    return kieSubmitAndPoll(endpoint, payload, apiKey, params.onRequestId, 60);
 }
 
 export async function generateI2I(apiKey, params) {
@@ -140,7 +196,7 @@ export async function generateI2I(apiKey, params) {
         payload.name = params.name || modelInfo.inputs.name.default;
     }
     Object.assign(payload, modelInfo?.defaults || {});
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 60);
+    return kieSubmitAndPoll(endpoint, payload, apiKey, params.onRequestId, 60);
 }
 
 export async function generateVideo(apiKey, params) {
@@ -155,7 +211,7 @@ export async function generateVideo(apiKey, params) {
     if (params.mode) payload.mode = params.mode;
     if (params.image_url) payload.image_url = params.image_url;
     Object.assign(payload, modelInfo?.defaults || {});
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
+    return kieSubmitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
 export async function generateI2V(apiKey, params) {
@@ -191,7 +247,7 @@ export async function generateI2V(apiKey, params) {
         payload.name = params.name || modelInfo.inputs.name.default;
     }
     Object.assign(payload, modelInfo?.defaults || {});
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
+    return kieSubmitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
 export async function generateMarketingStudioAd(apiKey, params) {
@@ -203,7 +259,7 @@ export async function generateMarketingStudioAd(apiKey, params) {
         images_list: params.images_list || [],
         video_files: params.video_files || []
     };
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
+    return muapiSubmitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
 export async function processV2V(apiKey, params) {
@@ -217,7 +273,7 @@ export async function processV2V(apiKey, params) {
     if (modelInfo?.hasPrompt && params.prompt) {
         payload.prompt = params.prompt;
     }
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
+    return kieSubmitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
 export async function processRecast(apiKey, params) {
@@ -234,7 +290,7 @@ export async function processRecast(apiKey, params) {
     if (params.aspect_ratio) {
         payload.aspect_ratio = params.aspect_ratio;
     }
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
+    return muapiSubmitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
 export async function processLipSync(apiKey, params) {
@@ -247,7 +303,7 @@ export async function processLipSync(apiKey, params) {
     if (modelInfo?.hasPrompt) payload.prompt = params.prompt || '';
     if (params.resolution) payload.resolution = params.resolution;
     if (params.seed !== undefined && params.seed !== -1) payload.seed = params.seed;
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
+    return kieSubmitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
 export async function generateAudio(apiKey, params) {
@@ -261,13 +317,13 @@ export async function generateAudio(apiKey, params) {
             payload[key] = params[key];
         }
     }
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
+    return kieSubmitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
 export function uploadFile(apiKey, file, onProgress) {
     return new Promise((resolve, reject) => {
         // kie.ai file-stream upload → returns a temporary public URL (data.downloadUrl).
-        const url = `${BASE_URL}/api/file-stream-upload`;
+        const url = `${KIE_UPLOAD_URL}`;
         const formData = new FormData();
         formData.append('file', file);
         formData.append('uploadPath', 'images/user-uploads');
@@ -752,7 +808,7 @@ export async function runClipping(apiKey, params) {
         aspect_ratio: params.aspect_ratio || "9:16",
         return_coordinates_only: !!params.return_coordinates_only
     };
-    return submitAndPoll("ai-clipping", payload, apiKey, params.onRequestId, 900);
+    return muapiSubmitAndPoll("ai-clipping", payload, apiKey, params.onRequestId, 900);
 }
 
 export async function runMotionGraphics(apiKey, params) {
@@ -761,7 +817,7 @@ export async function runMotionGraphics(apiKey, params) {
         aspect_ratio: params.aspect_ratio || "16:9",
         duration_seconds: params.duration_seconds || 6,
     };
-    return submitAndPoll("motion-graphics", payload, apiKey, params.onRequestId, 900);
+    return muapiSubmitAndPoll("motion-graphics", payload, apiKey, params.onRequestId, 900);
 }
 
 export async function runMotionGraphicsEdit(apiKey, params) {
@@ -771,5 +827,5 @@ export async function runMotionGraphicsEdit(apiKey, params) {
         aspect_ratio: params.aspect_ratio || "16:9",
         duration_seconds: params.duration_seconds || 6,
     };
-    return submitAndPoll("motion-graphics-edit", payload, apiKey, params.onRequestId, 900);
+    return muapiSubmitAndPoll("motion-graphics-edit", payload, apiKey, params.onRequestId, 900);
 }

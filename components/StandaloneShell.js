@@ -28,7 +28,8 @@ const TABS = [
   { id: 'apps', label: 'Explore Apps' },
 ];
 
-const STORAGE_KEY = 'kie_key';
+const STORAGE_KEY = 'kie_key';        // kie.ai key — powers all generation
+const MUAPI_STORAGE_KEY = 'muapi_key'; // Muapi key — powers platform features (optional)
 
 export default function StandaloneShell() {
   const params = useParams();
@@ -63,7 +64,8 @@ export default function StandaloneShell() {
     return 'image';
   };
   
-  const [apiKey, setApiKey] = useState(null);
+  const [apiKey, setApiKey] = useState(null);       // kie.ai key
+  const [muapiKey, setMuapiKey] = useState(null);   // Muapi key (platform features)
   const [activeTab, setActiveTab] = useState(getInitialTab());
 
   const [balance, setBalance] = useState(null);
@@ -141,24 +143,37 @@ export default function StandaloneShell() {
     const stored = localStorage.getItem(STORAGE_KEY);
     if (stored) {
       setApiKey(stored);
-      fetchBalance(stored);
       // Sync cookie immediately on mount to establish identity for background requests
       document.cookie = `kie_key=${stored}; path=/; max-age=31536000; SameSite=Lax`;
     }
+    const storedMuapi = localStorage.getItem(MUAPI_STORAGE_KEY);
+    if (storedMuapi) {
+      setMuapiKey(storedMuapi);
+      fetchBalance(storedMuapi);
+      document.cookie = `muapi_key=${storedMuapi}; path=/; max-age=31536000; SameSite=Lax`;
+    }
   }, [fetchBalance]);
 
-  const handleKeySave = useCallback((key) => {
+  const handleKeySave = useCallback((key, muapi) => {
     localStorage.setItem(STORAGE_KEY, key);
     setApiKey(key);
-    fetchBalance(key);
     document.cookie = `kie_key=${key}; path=/; max-age=31536000; SameSite=Lax`;
+    if (muapi) {
+      localStorage.setItem(MUAPI_STORAGE_KEY, muapi);
+      setMuapiKey(muapi);
+      fetchBalance(muapi);
+      document.cookie = `muapi_key=${muapi}; path=/; max-age=31536000; SameSite=Lax`;
+    }
   }, [fetchBalance]);
 
   const handleKeyChange = useCallback(() => {
     localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(MUAPI_STORAGE_KEY);
     setApiKey(null);
+    setMuapiKey(null);
     setBalance(null);
     document.cookie = "kie_key=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
+    document.cookie = "muapi_key=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
   }, []);
 
   // Inject API key into all outgoing Axios requests (prop-based approach)
@@ -167,31 +182,31 @@ export default function StandaloneShell() {
     // Safety: Clear any global defaults that might have been set previously
     delete axios.defaults.headers.common['x-api-key'];
 
-    if (!apiKey) return;
-
     const interceptorId = axios.interceptors.request.use((config) => {
-      // Check if URL is local/proxied
-      const isRelative = config.url.startsWith('/') || !config.url.startsWith('http');
-      const isInternalProxy = config.url.includes('/api/app') || config.url.includes('/api/workflow') || config.url.includes('/api/agents') || config.url.includes('/api/api') || config.url.includes('/api/v1');
+      const url = config.url || '';
+      // kie.ai generation goes through /api/kie* — the server route injects the
+      // kie_key cookie, so we leave those requests alone.
+      if (url.includes('/api/kie')) return config;
 
-      if (isRelative || isInternalProxy) {
-        config.headers['x-api-key'] = apiKey;
+      // Muapi platform proxies use the Muapi key (x-api-key).
+      const isMuapiProxy = url.includes('/api/app') || url.includes('/api/workflow') || url.includes('/api/agents') || url.includes('/api/api') || url.includes('/api/v1');
+      if (muapiKey && (isMuapiProxy || url.startsWith('/'))) {
+        config.headers['x-api-key'] = muapiKey;
       }
-      
       return config;
     });
 
     return () => {
       axios.interceptors.request.eject(interceptorId);
     };
-  }, [apiKey]);
+  }, [muapiKey]);
 
-  // Poll for balance every 30 seconds if key is present
+  // Poll for balance every 30 seconds if the Muapi key is present
   useEffect(() => {
-    if (!apiKey) return;
-    const interval = setInterval(() => fetchBalance(apiKey), 30000);
+    if (!muapiKey) return;
+    const interval = setInterval(() => fetchBalance(muapiKey), 30000);
     return () => clearInterval(interval);
-  }, [apiKey, fetchBalance]);
+  }, [muapiKey, fetchBalance]);
 
   // Drag and Drop Handlers
   const handleDragOver = useCallback((e) => {
@@ -358,19 +373,20 @@ export default function StandaloneShell() {
 
       {/* Studio Content */}
       <div className="flex-1 min-h-0 relative overflow-hidden">
+        {/* Generation studios use the kie.ai key; platform studios use the Muapi key. */}
         {activeTab === 'image'   && <ImageStudio   apiKey={apiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
         {activeTab === 'video'   && <VideoStudio   apiKey={apiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
-        {activeTab === 'clipping' && <ClippingStudio apiKey={apiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
-        {activeTab === 'vibe-motion' && <VibeMotionStudio apiKey={apiKey} />}
+        {activeTab === 'clipping' && <ClippingStudio apiKey={muapiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
+        {activeTab === 'vibe-motion' && <VibeMotionStudio apiKey={muapiKey} />}
         {activeTab === 'lipsync' && <LipSyncStudio apiKey={apiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
-        {activeTab === 'body-swap' && <RecastStudio apiKey={apiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
+        {activeTab === 'body-swap' && <RecastStudio apiKey={muapiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
         {activeTab === 'cinema'  && <CinemaStudio  apiKey={apiKey} />}
         {activeTab === 'audio'   && <AudioStudio   apiKey={apiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
-        {activeTab === 'marketing' && <MarketingStudio apiKey={apiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
-        {activeTab === 'workflows' && <WorkflowStudio apiKey={apiKey} isHeaderVisible={isHeaderVisible} onToggleHeader={setIsHeaderVisible} />}
-        {activeTab === 'agents' && <AgentStudio apiKey={apiKey} isHeaderVisible={isHeaderVisible} onToggleHeader={setIsHeaderVisible} />}
-        {activeTab === 'design-agent' && <DesignAgentStudio apiKey={apiKey} isHeaderVisible={isHeaderVisible} onToggleHeader={setIsHeaderVisible} />}
-        {activeTab === 'apps' && <AppsStudio apiKey={apiKey} />}
+        {activeTab === 'marketing' && <MarketingStudio apiKey={muapiKey} droppedFiles={droppedFiles} onFilesHandled={handleFilesHandled} />}
+        {activeTab === 'workflows' && <WorkflowStudio apiKey={muapiKey} isHeaderVisible={isHeaderVisible} onToggleHeader={setIsHeaderVisible} />}
+        {activeTab === 'agents' && <AgentStudio apiKey={muapiKey} isHeaderVisible={isHeaderVisible} onToggleHeader={setIsHeaderVisible} />}
+        {activeTab === 'design-agent' && <DesignAgentStudio apiKey={muapiKey} isHeaderVisible={isHeaderVisible} onToggleHeader={setIsHeaderVisible} />}
+        {activeTab === 'apps' && <AppsStudio apiKey={muapiKey} />}
       </div>
 
       {/* Settings Modal */}
@@ -385,10 +401,18 @@ export default function StandaloneShell() {
             <div className="space-y-4 mb-8">
               <div className="bg-white/5 border border-white/[0.03] rounded-md p-4">
                 <label className="block text-xs font-bold text-white/30 mb-2">
-                   Active API Key
+                   kie.ai Key <span className="text-[#22d3ee]">•</span> generation
                 </label>
                 <div className="text-[13px] font-mono text-white/80">
-                  {apiKey.slice(0, 8)}••••••••••••••••
+                  {apiKey ? `${apiKey.slice(0, 8)}••••••••••••••••` : '—'}
+                </div>
+              </div>
+              <div className="bg-white/5 border border-white/[0.03] rounded-md p-4">
+                <label className="block text-xs font-bold text-white/30 mb-2">
+                   Muapi Key <span className="text-white/20">— platform features</span>
+                </label>
+                <div className="text-[13px] font-mono text-white/80">
+                  {muapiKey ? `${muapiKey.slice(0, 8)}••••••••••••••••` : 'Not set — Workflows/Agents/Clipping disabled'}
                 </div>
               </div>
             </div>

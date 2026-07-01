@@ -1,21 +1,19 @@
 import { NextResponse } from 'next/server';
 
 // Proxies the browser's multipart upload to kie.ai's file-stream endpoint,
-// injecting the Bearer key (from the Authorization header or the kie_key cookie)
-// server-side so the browser never needs to hit api.kie.ai directly (CORS).
-const KIE_BASE = 'https://api.kie.ai';
+// injecting the Bearer key (kie_key cookie, or a client-supplied key) so the
+// browser never hits api.kie.ai directly (CORS).
+const KIE_UPLOAD_URL = 'https://api.kie.ai/api/file-stream-upload';
 
 function getApiKey(request) {
+    const cookieKey = request.cookies.get('kie_key')?.value;
+    if (cookieKey) return cookieKey;
     const auth = request.headers.get('authorization');
     if (auth) return auth.replace(/^Bearer\s+/i, '');
-    const headerKey = request.headers.get('x-api-key');
-    if (headerKey) return headerKey;
-    return request.cookies.get('kie_key')?.value;
+    return request.headers.get('x-api-key');
 }
 
 export async function POST(request) {
-    const targetUrl = `${KIE_BASE}/api/file-stream-upload`;
-
     const headers = new Headers(request.headers);
     headers.delete('host');
     headers.delete('connection');
@@ -28,7 +26,7 @@ export async function POST(request) {
 
     try {
         const body = await request.arrayBuffer();
-        const response = await fetch(targetUrl, { method: 'POST', headers, body });
+        const response = await fetch(KIE_UPLOAD_URL, { method: 'POST', headers, body });
         const data = await response.json();
         return NextResponse.json(data, { status: response.status });
     } catch (error) {
